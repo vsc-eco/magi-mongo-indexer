@@ -33,11 +33,11 @@ type liqSwap struct {
 func TestLiquidityView_BooksTheNodeShareAsTheNodeDoes(t *testing.T) {
 	db := pgTestDB(t)
 	mdb := mongoTestDB(t)
-	m, err := mapper.LoadMappings("../../config/events/dex_pool_mappings.yaml")
+	m, err := mapper.LoadMappings("../../config/events")
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, err := mapper.LoadViews("../../config/events/dex_pool_views.yaml")
+	v, err := mapper.LoadViews("../../config/events")
 	if err != nil {
 		t.Fatal(err)
 	}

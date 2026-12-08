@@ -3,18 +3,33 @@
 # ===============================
 
 views:
-  # Pool registry - one row per discovered pool
+  # Pool registry - one row per pool the DEX router swaps through.
+  #
+  # INDEXER-REGISTRY-FIRSTMATCH-1: discovery indexes any contract that logs
+  # pool_init, so listing every pool_init let anyone add a row for a pair
+  # (e.g. before the real pool at launch); Altera and the SDK take the first
+  # row for a pair and priced min_amount_out from THAT contract's reserves
+  # while the router executed on the real pool. A pool is listed only when
+  # the router maps its own pair to it (dex-router-v2 register_pool: owner
+  # only, one pool per pair, never replaced, pair stored lowercase and
+  # alphabetical), so the registry is the pool the swap really goes to.
   - name: dex_pool_registry
     sql: |
       CREATE OR REPLACE VIEW dex_pool_registry AS
       SELECT
-        indexer_contract_id AS pool_contract,
-        asset0,
-        asset1,
-        fee_bps,
-        indexer_block_height AS init_block,
-        indexer_ts AS init_ts
-      FROM dex_pool_init_events;
+        i.indexer_contract_id AS pool_contract,
+        i.asset0,
+        i.asset1,
+        i.fee_bps,
+        i.indexer_block_height AS init_block,
+        i.indexer_ts AS init_ts
+      FROM dex_pool_init_events i
+      WHERE EXISTS (
+        SELECT 1 FROM dex_router_register_pool_events r
+        WHERE r.pool_contract_id = i.indexer_contract_id
+          AND r.asset0 = LEAST(LOWER(i.asset0), LOWER(i.asset1))
+          AND r.asset1 = GREATEST(LOWER(i.asset0), LOWER(i.asset1)))
+      ORDER BY i.indexer_block_height, i.indexer_contract_id;
 
   # Current liquidity per pool (net of adds - removes + swap impact
   # - protocol-fee drain).
