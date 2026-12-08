@@ -30,12 +30,23 @@ views:
   # recipient receives; the view subtracts the drain per asset to stay in exact
   # agreement with on-chain `r0`/`r1`.
   #
-  # protocol_drain depends on the fee log layout (see dex_pool_mappings.yaml):
-  #   legacy/v1 fee log -> magi_fee
-  #   pendulum  fee log -> node_share + network_credit (ns + nc); the LP share
-  #                        stays in the pool and the HBD node bucket (nb) is a
-  #                        different asset, so neither drains the reserve here.
-  # COALESCE picks magi_fee when present, else the pendulum ns+nc sum.
+  # What leaves the reserves per fee row (see dex_pool_mappings.yaml for the
+  # layouts), exactly as the node and the contract move it
+  # (INDEXER-NODESHARE-MISBOOK-1: go-vsc-node
+  # modules/incentive-pendulum/wasm/applier.go ApplySwapFees, dex-contracts
+  # contracts/dex/main.go DX-H1 network-credit subtraction):
+  #   legacy/v1 fee log       -> magi_fee leaves the output asset
+  #   pendulum, output HBD    -> node_share (to the node bucket) and
+  #                              network_credit leave the HBD reserve
+  #   pendulum, output not HBD-> network_credit leaves the output reserve; the
+  #                              node share stays in it (the applier sells it
+  #                              back to the pool) and node_bucket_hbd, the
+  #                              HBD it is sold for, leaves the other (HBD)
+  #                              reserve
+  # The view used to subtract ns+nc from the output asset in every case, so
+  # non-HBD-output swaps over-stated the HBD side and under-stated the other
+  # (live 12-08: BTC/HBD -1.14% / +1.42%; with this booking <= 0.124%, five
+  # pools exact).
   #
   # Only fee logs that carry `asset` participate: legacy 4-field rows have
   # `asset IS NULL` and are ignored (pools with only legacy history still
@@ -69,15 +80,29 @@ views:
         JOIN pool_assets p ON s.indexer_contract_id = p.indexer_contract_id
         GROUP BY s.indexer_contract_id
       ),
-      magi_fee_drain AS (
+      fee_drain_rows AS (
         SELECT
-          f.indexer_contract_id,
-          SUM(CASE WHEN f.asset = p.asset0 THEN COALESCE(f.magi_fee, COALESCE(f.node_share, 0) + COALESCE(f.network_credit, 0)) ELSE 0 END) AS magi0,
-          SUM(CASE WHEN f.asset = p.asset1 THEN COALESCE(f.magi_fee, COALESCE(f.node_share, 0) + COALESCE(f.network_credit, 0)) ELSE 0 END) AS magi1
+          f.indexer_contract_id, f.asset, p.asset0, p.asset1,
+          CASE
+            WHEN f.magi_fee IS NOT NULL THEN f.magi_fee
+            WHEN f.asset = 'hbd' THEN COALESCE(f.node_share, 0) + COALESCE(f.network_credit, 0)
+            ELSE COALESCE(f.network_credit, 0)
+          END AS out_drain,
+          CASE
+            WHEN f.magi_fee IS NULL AND f.asset <> 'hbd' THEN COALESCE(f.node_bucket_hbd, 0)
+            ELSE 0
+          END AS other_drain
         FROM dex_pool_fee_events f
         JOIN pool_assets p ON f.indexer_contract_id = p.indexer_contract_id
         WHERE f.asset IS NOT NULL
-        GROUP BY f.indexer_contract_id
+      ),
+      magi_fee_drain AS (
+        SELECT
+          indexer_contract_id,
+          SUM(CASE WHEN asset = asset0 THEN out_drain WHEN asset = asset1 THEN other_drain ELSE 0 END) AS magi0,
+          SUM(CASE WHEN asset = asset1 THEN out_drain WHEN asset = asset0 THEN other_drain ELSE 0 END) AS magi1
+        FROM fee_drain_rows
+        GROUP BY indexer_contract_id
       )
       SELECT
         COALESCE(a.indexer_contract_id, r.indexer_contract_id) AS pool_contract,
