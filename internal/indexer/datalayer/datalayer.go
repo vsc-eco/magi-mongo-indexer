@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 
 	"github.com/tibfox/magi-mongo-indexer/internal/indexer/parser"
@@ -32,9 +33,12 @@ func EnsureTables(db *sql.DB, mappings *types.MappingFile) error {
 		log TEXT,
 		log_hash TEXT GENERATED ALWAYS AS (md5(log)) STORED,
 		ts TIMESTAMP,
-		UNIQUE (block_height, tx_hash, contract_address, log_hash)
+		log_occ INT NOT NULL DEFAULT 0
 	)`)
 	if err != nil {
+		return err
+	}
+	if err := ensureRawLogKey(db); err != nil {
 		return err
 	}
 
@@ -108,10 +112,103 @@ func EnsureTables(db *sql.DB, mappings *types.MappingFile) error {
 				return err
 			}
 
+			if err := rekeyLegacyRows(db, m.Table); err != nil {
+				return err
+			}
+
 			log.Println("Ensured table:", m.Table)
 		}
 	}
 	return nil
+}
+
+// ensureRawLogKey makes contract_logs keep two identical logs of one contract
+// in one tx (INDEXER-DEDUP-CROSS-CONTRACT-1): the unique key gains log_occ.
+// Existing rows are the first of their kind (the old key dropped the rest), so
+// they keep log_occ 0. The new index is built before the old constraint goes,
+// so the table is never without a unique key.
+func ensureRawLogKey(db *sql.DB) error {
+	if _, err := db.Exec(`ALTER TABLE contract_logs ADD COLUMN IF NOT EXISTS log_occ INT NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS contract_logs_event_key
+		ON contract_logs (block_height, tx_hash, contract_address, log_hash, log_occ)`); err != nil {
+		return err
+	}
+	rows, err := db.Query(`SELECT conname FROM pg_constraint
+		WHERE conrelid = 'contract_logs'::regclass AND contype = 'u'`)
+	if err != nil {
+		return err
+	}
+	var old []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		old = append(old, name)
+	}
+	rows.Close()
+	for _, name := range old {
+		if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE contract_logs DROP CONSTRAINT %s`, pqQuoteIdent(name))); err != nil {
+			return err
+		}
+		log.Printf("[schema] contract_logs: dropped the old unique key %s (identical logs are now kept)", name)
+	}
+	return nil
+}
+
+// rekeyLegacyRows moves a typed table's rows written under the old event key
+// (block:tx:log, INDEXER-DEDUP-CROSS-CONTRACT-1) to the new one, EventKey with
+// occurrence 0: the old key kept only the first of identical logs, so every
+// old row is an occurrence 0 of its own contract. indexer_key_v marks the key
+// a row carries (1 old, 2 new); a row an older binary writes gets 1 and is
+// moved on the next start, so a restart or rollback never leaves an old key
+// that a re-read would insert a second time.
+func rekeyLegacyRows(db *sql.DB, table string) error {
+	t := pqQuoteIdent(table)
+	if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS indexer_key_v SMALLINT NOT NULL DEFAULT 1`, t)); err != nil {
+		return err
+	}
+	// An old-key row whose new key is already taken is a second copy of that
+	// event (an older binary read it again after a rollback): drop it, or
+	// the UPDATE below would hit the unique index and the indexer would not
+	// start.
+	if res, err := db.Exec(fmt.Sprintf(`DELETE FROM %[1]s o
+		WHERE o.indexer_key_v = 1 AND o.indexer_log_hash IS NOT NULL AND o.indexer_contract_id IS NOT NULL
+		  AND EXISTS (SELECT 1 FROM %[1]s n WHERE n.indexer_log_hash =
+		      encode(sha256(convert_to(o.indexer_log_hash || ':' || o.indexer_contract_id || ':0', 'UTF8')), 'hex'))`, t)); err != nil {
+		return fmt.Errorf("rekey %s: %w", table, err)
+	} else if n, _ := res.RowsAffected(); n > 0 {
+		log.Printf("[schema] %s: %d old-key copy(ies) of rows already on the new key dropped", table, n)
+	}
+	res, err := db.Exec(fmt.Sprintf(`UPDATE %s
+		SET indexer_log_hash = encode(sha256(convert_to(indexer_log_hash || ':' || indexer_contract_id || ':0', 'UTF8')), 'hex'),
+		    indexer_key_v = 2
+		WHERE indexer_key_v = 1 AND indexer_log_hash IS NOT NULL AND indexer_contract_id IS NOT NULL`, t))
+	if err != nil {
+		return fmt.Errorf("rekey %s: %w", table, err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		log.Printf("[schema] %s: %d row(s) moved to the per-contract event key", table, n)
+	}
+	var left int64
+	if err := db.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE indexer_key_v = 1`, t)).Scan(&left); err == nil && left > 0 {
+		log.Printf("[schema] WARNING %s: %d row(s) have no contract id and keep the old key", table, left)
+	}
+	return nil
+}
+
+// EventKey is a typed row's unique key: the old key (sha256 of
+// "block:tx:log") extended with the contract and the log's occurrence among
+// identical logs of that contract output, so identical logs from two
+// contracts, or twice from one, are two rows (INDEXER-DEDUP-CROSS-CONTRACT-1).
+// Midgard keys an event by its position the same way (block, tx, event index).
+func EventKey(blockHeight uint64, txHash, logStr, contract string, occurrence int) string {
+	base := sha256.Sum256([]byte(fmt.Sprintf("%d:%s:%s", blockHeight, txHash, logStr)))
+	k := sha256.Sum256([]byte(hex.EncodeToString(base[:]) + ":" + contract + ":" + strconv.Itoa(occurrence)))
+	return hex.EncodeToString(k[:])
 }
 
 func sanitizeIdent(name string) string {
@@ -224,14 +321,12 @@ func BuildInsertSQL(mapping types.EventMapping, ev types.LogEvent) (string, []in
 	parsed := parser.ParseLog(mapping, ev.Log)
 
 	// Core fields
-	hashInput := fmt.Sprintf("%d:%s:%s", ev.BlockHeight, ev.TxHash, ev.Log)
-	hashBytes := sha256.Sum256([]byte(hashInput))
-	logHash := hex.EncodeToString(hashBytes[:])
+	logHash := EventKey(ev.BlockHeight, ev.TxHash, ev.Log, ev.ContractAddress, ev.Occurrence)
 
-	cols := []string{"indexer_block_height", "indexer_tx_hash", "indexer_output_hash", "indexer_ts", "indexer_log_hash", "indexer_contract_id"}
-	vals := []interface{}{ev.BlockHeight, ev.TxHash, ev.OutputHash, ev.Timestamp, logHash, ev.ContractAddress}
-	placeholders := []string{"$1", "$2", "$3", "$4", "$5", "$6"}
-	i := 7
+	cols := []string{"indexer_block_height", "indexer_tx_hash", "indexer_output_hash", "indexer_ts", "indexer_log_hash", "indexer_contract_id", "indexer_key_v"}
+	vals := []interface{}{ev.BlockHeight, ev.TxHash, ev.OutputHash, ev.Timestamp, logHash, ev.ContractAddress, 2}
+	placeholders := []string{"$1", "$2", "$3", "$4", "$5", "$6", "$7"}
+	i := 8
 
 	// Add dynamic columns extracted from the log
 	for col, val := range parsed {

@@ -324,6 +324,10 @@ func processContract(
 			break
 		}
 
+		// INDEXER-DEDUP-CROSS-CONTRACT-1: identical logs (same tx, same text)
+		// in one output are counted, so each is its own row.
+		seen := map[string]int{}
+
 		// Process each result that has logs, matching with corresponding input
 		for resultIdx, result := range doc.Results {
 			if len(result.Logs) == 0 {
@@ -366,6 +370,8 @@ func processContract(
 
 			// Process each log in the result
 			for _, logEntry := range result.Logs {
+				occ := seen[txHash+"\x00"+logEntry]
+				seen[txHash+"\x00"+logEntry] = occ + 1
 				ev := types.LogEvent{
 					BlockHeight:     blockHeight,
 					TxHash:          txHash,
@@ -373,14 +379,15 @@ func processContract(
 					ContractAddress: doc.ContractID,
 					Log:             logEntry,
 					Timestamp:       timestamp,
+					Occurrence:      occ,
 				}
 
 				// Insert raw log for traceability
 				_, err := db.Exec(
-					`INSERT INTO contract_logs (block_height, tx_hash, contract_address, log, ts)
-					 VALUES ($1, $2, $3, $4, $5)
+					`INSERT INTO contract_logs (block_height, tx_hash, contract_address, log, ts, log_occ)
+					 VALUES ($1, $2, $3, $4, $5, $6)
 					 ON CONFLICT DO NOTHING`,
-					ev.BlockHeight, ev.TxHash, ev.ContractAddress, ev.Log, ev.Timestamp,
+					ev.BlockHeight, ev.TxHash, ev.ContractAddress, ev.Log, ev.Timestamp, ev.Occurrence,
 				)
 				if err != nil {
 					log.Printf("[mongo] insert contract_logs error: %v", err)
@@ -478,9 +485,18 @@ func scanForDiscovery(
 			continue
 		}
 
-		// Check each log for the discover event
+		// Check each log for the discover event. Occurrences are counted
+		// as processContract counts them (same tx key), so the discover
+		// event's row gets the same key on both paths.
+		seen := map[string]int{}
 		for resultIdx, result := range doc.Results {
+			occTx := doc.DocID
+			if resultIdx < len(doc.Inputs) {
+				occTx = doc.Inputs[resultIdx]
+			}
 			for _, logEntry := range result.Logs {
+				occ := seen[occTx+"\x00"+logEntry]
+				seen[occTx+"\x00"+logEntry] = occ + 1
 				if !mapper.MatchesLogType(*discoverMapping, logEntry) {
 					continue
 				}
@@ -530,14 +546,15 @@ func scanForDiscovery(
 						ContractAddress: doc.ContractID,
 						Log:             logEntry,
 						Timestamp:       timestamp,
+						Occurrence:      occ,
 					}
 
 					// Insert raw log
 					_, _ = db.Exec(
-						`INSERT INTO contract_logs (block_height, tx_hash, contract_address, log, ts)
-						 VALUES ($1, $2, $3, $4, $5)
+						`INSERT INTO contract_logs (block_height, tx_hash, contract_address, log, ts, log_occ)
+						 VALUES ($1, $2, $3, $4, $5, $6)
 						 ON CONFLICT DO NOTHING`,
-						ev.BlockHeight, ev.TxHash, ev.ContractAddress, ev.Log, ev.Timestamp,
+						ev.BlockHeight, ev.TxHash, ev.ContractAddress, ev.Log, ev.Timestamp, ev.Occurrence,
 					)
 
 					// Insert into mapped table if there's a mapping for the discover event

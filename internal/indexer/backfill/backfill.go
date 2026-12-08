@@ -6,13 +6,12 @@
 package backfill
 
 import (
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"log"
 	"strings"
 
+	"github.com/tibfox/magi-mongo-indexer/internal/indexer/datalayer"
 	"github.com/tibfox/magi-mongo-indexer/internal/indexer/mapper"
 	"github.com/tibfox/magi-mongo-indexer/internal/indexer/parser"
 	"github.com/tibfox/magi-mongo-indexer/internal/indexer/types"
@@ -73,7 +72,7 @@ func runContract(db *sql.DB, addr string, events []types.EventMapping, blocks ui
 	}
 
 	rows, err := db.Query(
-		`SELECT block_height, tx_hash, log FROM contract_logs
+		`SELECT block_height, tx_hash, log, log_occ FROM contract_logs
 		 WHERE contract_address = $1 AND block_height >= $2`,
 		addr, fromBlock,
 	)
@@ -86,7 +85,8 @@ func runContract(db *sql.DB, addr string, events []types.EventMapping, blocks ui
 	for rows.Next() {
 		var blockHeight uint64
 		var txHash, logStr string
-		if err := rows.Scan(&blockHeight, &txHash, &logStr); err != nil {
+		var occ int
+		if err := rows.Scan(&blockHeight, &txHash, &logStr, &occ); err != nil {
 			continue
 		}
 
@@ -106,11 +106,8 @@ func runContract(db *sql.DB, addr string, events []types.EventMapping, blocks ui
 			continue
 		}
 
-		// indexer_log_hash is sha256("block:tx:log") — same construction
-		// as datalayer.BuildInsertSQL uses on insert.
-		hashInput := fmt.Sprintf("%d:%s:%s", blockHeight, txHash, logStr)
-		hashBytes := sha256.Sum256([]byte(hashInput))
-		logHash := hex.EncodeToString(hashBytes[:])
+		// The row's key, built as datalayer.BuildInsertSQL builds it on insert.
+		logHash := datalayer.EventKey(blockHeight, txHash, logStr, addr, occ)
 
 		if n, err := update(db, *match, logHash, parsed); err != nil {
 			log.Printf("[backfill] update failed for %s log_hash=%s: %v", match.Table, logHash, err)
