@@ -62,7 +62,9 @@ func BackfillFromGeneric(db *sql.DB) error {
 
 			// Find the correct event mapping under this contract
 			if mapping := mapper.FindMapping(ev.ContractAddress, ev.Log); mapping != nil {
-				datalayer.InsertLog(db, *mapping, ev)
+				if err := datalayer.InsertLog(db, *mapping, ev); err != nil {
+					log.Printf("[backfill] insert failed: %v", err)
+				}
 			} else {
 				log.Printf("[backfill] no mapping found for log in contract %s: %s", addr, ev.Log)
 			}
@@ -110,7 +112,10 @@ func ReplayCollapsedLogs(db *sql.DB) error {
 	replayed := 0
 	for _, ev := range evs {
 		if mapping := mapper.FindMapping(ev.ContractAddress, ev.Log); mapping != nil {
-			datalayer.InsertLog(db, *mapping, ev)
+			// A failed write is kept and retried (INDEXER-INSERT-FAIL-LOST-1).
+			if err := storeEvent(db, ev, mapping); err != nil {
+				return err
+			}
 			replayed++
 		}
 	}

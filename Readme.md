@@ -56,7 +56,7 @@ The indexer creates an `indexer_health` view queryable through Hasura's GraphQL 
 ```graphql
 query {
   indexer_health {
-    status              # ok | starting | stale | node_behind
+    status              # ok | starting | stale | node_behind | degraded
     seconds_since_poll
     mongo_head_block
     mongo_head_time
@@ -78,6 +78,7 @@ query {
 | `starting` | no poll has completed yet |
 | `stale` | no successful poll for 10 minutes (e.g. MongoDB unreachable); `last_error` says why |
 | `node_behind` | polls succeed, but the node stopped syncing (MongoDB's newest Hive block is over 10 minutes old) |
+| `degraded` | polls succeed, but some events could not be written (e.g. a value the table refuses). They are kept in the Postgres table `indexer_dead_letters` (with `last_error`) and retried every poll; one that is stored leaves the table. One that can never be stored (a log Postgres refuses as text) stays until an operator removes it |
 
 `scripts/check_health.py <graphql-url>` turns this into alerts (Python 3, standard library only). Run it from cron; it keeps a small state file per indexer and only notifies on changes:
 

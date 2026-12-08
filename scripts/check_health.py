@@ -43,7 +43,7 @@ RED, ORANGE, GREEN = 0xE74C3C, 0xE67E22, 0x2ECC71
 
 
 def fetch_health(url):
-    """Return (kind, health) where kind is ok/starting/stale/node_behind/unreachable."""
+    """Return (kind, health): kind is ok/starting/stale/node_behind/degraded/unreachable."""
     req = urllib.request.Request(
         url, data=json.dumps({"query": QUERY}).encode(),
         headers={"content-type": "application/json"})
@@ -57,7 +57,7 @@ def fetch_health(url):
         return "unreachable", {"error": json.dumps(body.get("errors") or body)[:500]}
     health = rows[0]
     status = health.get("status")
-    if status not in ("ok", "starting", "stale", "node_behind"):
+    if status not in ("ok", "starting", "stale", "node_behind", "degraded"):
         return "unreachable", {"error": f"unexpected status {status!r}"}
     return status, health
 
@@ -95,6 +95,8 @@ TITLES = {
               "No successful poll of MongoDB for over 10 minutes. Data is not updating."),
     "node_behind": ("🟠 Node behind", ORANGE,
                     "The indexer polls fine, but the node stopped syncing: MongoDB's newest Hive block is over 10 minutes old."),
+    "degraded": ("🟠 Events not stored", ORANGE,
+                 "The indexer polls fine, but some events could not be written. They wait in the indexer_dead_letters table and are retried every poll; until then their tables are missing rows."),
     "unreachable": ("🔴 Indexer unreachable", RED,
                     "The health endpoint did not answer with a status."),
 }

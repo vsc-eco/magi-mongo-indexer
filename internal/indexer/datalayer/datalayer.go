@@ -4,10 +4,14 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/lib/pq"
 
 	"github.com/tibfox/magi-mongo-indexer/internal/indexer/parser"
 	"github.com/tibfox/magi-mongo-indexer/internal/indexer/types"
@@ -39,6 +43,9 @@ func EnsureTables(db *sql.DB, mappings *types.MappingFile) error {
 		return err
 	}
 	if err := ensureRawLogKey(db); err != nil {
+		return err
+	}
+	if err := ensureDeadLetterTable(db); err != nil {
 		return err
 	}
 
@@ -348,11 +355,164 @@ func BuildInsertSQL(mapping types.EventMapping, ev types.LogEvent) (string, []in
 }
 
 // InsertLog builds and executes the INSERT against the DB.
-func InsertLog(db *sql.DB, mapping types.EventMapping, ev types.LogEvent) {
+func InsertLog(db *sql.DB, mapping types.EventMapping, ev types.LogEvent) error {
 	stmt, vals := BuildInsertSQL(mapping, ev)
+	_, err := db.Exec(stmt, vals...)
+	return err
+}
 
-	if _, err := db.Exec(stmt, vals...); err != nil {
-		log.Printf("insert failed: %v", err)
+// InsertRawLog writes the event's raw log to contract_logs.
+func InsertRawLog(db *sql.DB, ev types.LogEvent) error {
+	_, err := db.Exec(
+		`INSERT INTO contract_logs (block_height, tx_hash, contract_address, log, ts, log_occ)
+		 VALUES ($1, $2, $3, $4, $5, $6)
+		 ON CONFLICT DO NOTHING`,
+		ev.BlockHeight, ev.TxHash, ev.ContractAddress, ev.Log, ev.Timestamp, ev.Occurrence,
+	)
+	return err
+}
+
+// writeBackoff is the wait before each retry of a write that failed on the
+// database link or load (INDEXER-INSERT-FAIL-LOST-1).
+var writeBackoff = []time.Duration{250 * time.Millisecond, time.Second}
+
+// retryable reports whether a write error is about the database (link, load,
+// shutdown, a timeout, a deadlock), so the same write can work a moment
+// later, rather than about the row itself (bad value, bad text, missing
+// column), which fails the same way every time.
+func retryable(err error) bool {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) {
+		switch pqErr.Code.Class() {
+		case "08", "40", "53", "57", "58":
+			return true
+		}
+		return false
+	}
+	return true // connection reset, EOF, bad conn: not about the row
+}
+
+// WriteWithRetry runs a write, and again after a short wait while it fails
+// on the database rather than on the row.
+func WriteWithRetry(write func() error) error {
+	err := write()
+	for i := 0; err != nil && retryable(err) && i < len(writeBackoff); i++ {
+		time.Sleep(writeBackoff[i])
+		err = write()
+	}
+	return err
+}
+
+// Dead-letter kinds: which write failed.
+const (
+	DeadRaw   = "raw"   // contract_logs
+	DeadTyped = "typed" // the mapping's table
+)
+
+// ensureDeadLetterTable creates indexer_dead_letters (INDEXER-INSERT-FAIL-
+// LOST-1): an event whose write failed is kept here, retried every poll and
+// removed once it is stored, so the indexer goes on with the next event and
+// never drops one. The log is kept as bytes: a log Postgres refuses as text
+// (a NUL byte) must still be kept.
+func ensureDeadLetterTable(db *sql.DB) error {
+	_, err := db.Exec(`
+		CREATE TABLE IF NOT EXISTS indexer_dead_letters (
+			id BIGSERIAL PRIMARY KEY,
+			kind TEXT NOT NULL,
+			target TEXT NOT NULL,
+			block_height BIGINT NOT NULL,
+			tx_hash TEXT NOT NULL,
+			output_hash TEXT NOT NULL DEFAULT '',
+			contract_address TEXT NOT NULL,
+			log BYTEA NOT NULL,
+			log_md5 TEXT GENERATED ALWAYS AS (md5(log)) STORED,
+			log_occ INT NOT NULL DEFAULT 0,
+			ts TEXT NOT NULL DEFAULT '',
+			attempts INT NOT NULL DEFAULT 1,
+			last_error TEXT,
+			first_failed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			last_failed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			UNIQUE (kind, target, block_height, tx_hash, contract_address, log_md5, log_occ)
+		)`)
+	if err != nil {
+		return fmt.Errorf("failed to create indexer_dead_letters: %w", err)
+	}
+	return nil
+}
+
+// cleanText makes a value safe for a TEXT column (no NUL, valid UTF-8), so
+// the dead letter itself can always be written.
+func cleanText(v string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(v, "\x00", ""), "?")
+}
+
+// DeadLetter keeps an event whose write failed. The same event failing again
+// only bumps attempts. An error here means the event is not stored anywhere:
+// the caller must not move its cursor past it.
+func DeadLetter(db *sql.DB, kind, target string, ev types.LogEvent, cause error) error {
+	err := WriteWithRetry(func() error {
+		_, err := db.Exec(`
+			INSERT INTO indexer_dead_letters
+				(kind, target, block_height, tx_hash, output_hash, contract_address, log, log_occ, ts, last_error)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			ON CONFLICT (kind, target, block_height, tx_hash, contract_address, log_md5, log_occ)
+			DO UPDATE SET attempts = indexer_dead_letters.attempts + 1,
+				last_error = EXCLUDED.last_error, last_failed_at = NOW()`,
+			kind, cleanText(target), ev.BlockHeight, cleanText(ev.TxHash), cleanText(ev.OutputHash),
+			cleanText(ev.ContractAddress), []byte(ev.Log), ev.Occurrence, cleanText(ev.Timestamp),
+			cleanText(cause.Error()))
+		return err
+	})
+	if err == nil {
+		log.Printf("[dead-letter] %s write to %s failed, event kept for retry (block %d tx %s contract %s): %v",
+			kind, target, ev.BlockHeight, ev.TxHash, ev.ContractAddress, cause)
+	}
+	return err
+}
+
+// DeadLetterRow is one kept event.
+type DeadLetterRow struct {
+	ID     int64
+	Kind   string
+	Target string
+	Event  types.LogEvent
+}
+
+// ListDeadLetters returns up to limit kept events, the longest-waiting retry
+// first, so one that keeps failing does not starve the rest.
+func ListDeadLetters(db *sql.DB, limit int) ([]DeadLetterRow, error) {
+	rows, err := db.Query(`
+		SELECT id, kind, target, block_height, tx_hash, output_hash, contract_address, log, log_occ, ts
+		FROM indexer_dead_letters ORDER BY last_failed_at, id LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DeadLetterRow
+	for rows.Next() {
+		var r DeadLetterRow
+		var logBytes []byte
+		if err := rows.Scan(&r.ID, &r.Kind, &r.Target, &r.Event.BlockHeight, &r.Event.TxHash, &r.Event.OutputHash,
+			&r.Event.ContractAddress, &logBytes, &r.Event.Occurrence, &r.Event.Timestamp); err != nil {
+			return nil, err
+		}
+		r.Event.Log = string(logBytes)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ResolveDeadLetter removes a kept event that is now stored.
+func ResolveDeadLetter(db *sql.DB, id int64) error {
+	_, err := db.Exec(`DELETE FROM indexer_dead_letters WHERE id = $1`, id)
+	return err
+}
+
+// RetryFailed records another failed retry of a kept event.
+func RetryFailed(db *sql.DB, id int64, cause error) {
+	if _, err := db.Exec(`UPDATE indexer_dead_letters SET attempts = attempts + 1,
+		last_error = $2, last_failed_at = NOW() WHERE id = $1`, id, cleanText(cause.Error())); err != nil {
+		log.Printf("[dead-letter] failed to record retry of %d: %v", id, err)
 	}
 }
 
@@ -368,10 +528,17 @@ func pqQuoteIdent(ident string) string {
 // chain from an indexer that has lost MongoDB.
 //
 // status is 'ok', 'starting' (no poll yet), 'stale' (no successful poll for
-// 10 minutes) or 'node_behind' (polls succeed but MongoDB's newest Hive block
-// is over 10 minutes old, i.e. the node itself stopped syncing).
+// 10 minutes), 'node_behind' (polls succeed but MongoDB's newest Hive block
+// is over 10 minutes old, i.e. the node itself stopped syncing) or 'degraded'
+// (polls succeed but some events could not be stored yet: they wait in
+// indexer_dead_letters and are retried every poll). The columns stay as they
+// were, so an older binary started on this database (rollback) can still
+// replace the view.
 func EnsureHealthView(db *sql.DB) error {
 	if err := EnsureHeartbeatTable(db); err != nil {
+		return err
+	}
+	if err := ensureDeadLetterTable(db); err != nil {
 		return err
 	}
 	_, err := db.Exec(`
@@ -391,6 +558,7 @@ func EnsureHealthView(db *sql.DB) error {
 				WHEN hb.last_poll_at IS NULL THEN 'starting'
 				WHEN NOW() - hb.last_poll_at > INTERVAL '10 minutes' THEN 'stale'
 				WHEN NOW() - hb.mongo_head_time > INTERVAL '10 minutes' THEN 'node_behind'
+				WHEN EXISTS (SELECT 1 FROM indexer_dead_letters) THEN 'degraded'
 				ELSE 'ok'
 			END AS status
 		FROM (

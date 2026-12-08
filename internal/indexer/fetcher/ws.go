@@ -231,7 +231,9 @@ func runSubscription(db *sql.DB, conn *websocket.Conn) {
 			}
 
 			if mapping := mapper.FindMapping(ev.ContractAddress, ev.Log); mapping != nil {
-				datalayer.InsertLog(db, *mapping, ev)
+				if err := datalayer.InsertLog(db, *mapping, ev); err != nil {
+					log.Printf("[ws] insert failed: %v", err)
+				}
 			}
 		}
 	}
