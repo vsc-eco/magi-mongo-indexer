@@ -8,6 +8,11 @@ type LogEvent struct {
 	ContractAddress string `json:"contractAddress"`
 	Log             string `json:"log"`
 	Timestamp       string `json:"timestamp"`
+	// Occurrence counts the byte-identical logs (same tx, same log text) that
+	// came before this one in the same contract output: 0 for the first. Part
+	// of the event's key (INDEXER-DEDUP-CROSS-CONTRACT-1), so two identical
+	// logs are two rows.
+	Occurrence int `json:"-"`
 }
 
 // MappingFile represents the contents of a single *_mappings.yaml file.

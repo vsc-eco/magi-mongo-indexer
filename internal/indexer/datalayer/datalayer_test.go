@@ -259,9 +259,10 @@ func TestBuildInsertSQL_EmptyLog(t *testing.T) {
 		t.Errorf("expected valid INSERT statement for empty log")
 	}
 
-	// Should have exactly 6 core values
-	if len(vals) != 6 {
-		t.Errorf("expected 6 core values for empty log, got %d", len(vals))
+	// Should have exactly 7 core values (the 7th is the key version,
+	// INDEXER-DEDUP-CROSS-CONTRACT-1)
+	if len(vals) != 7 {
+		t.Errorf("expected 7 core values for empty log, got %d", len(vals))
 	}
 }
 

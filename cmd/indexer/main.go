@@ -73,6 +73,10 @@ func main() {
 	if err := mapper.LoadDiscoveredContracts(db); err != nil {
 		log.Fatal("❌ failed to load discovered contracts:", err)
 	}
+	// INDEXER-DEDUP-CROSS-CONTRACT-1: restore rows the old event key merged.
+	if err := fetcher.ReplayCollapsedLogs(db); err != nil {
+		log.Printf("[replay] error: %v", err)
+	}
 
 	if err := datalayer.EnsureViews(db, views); err != nil {
 		log.Fatal("❌ failed to ensure views:", err)

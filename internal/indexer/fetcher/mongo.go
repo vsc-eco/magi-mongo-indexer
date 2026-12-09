@@ -204,6 +204,9 @@ func HandleMongo(db *sql.DB, mongoURI string, dbName string, pollInterval time.D
 				}
 			}
 
+			// Retry events whose write failed (INDEXER-INSERT-FAIL-LOST-1)
+			ReplayDeadLetters(db)
+
 			if pollErr != nil {
 				datalayer.RecordPollError(db, pollErr)
 			} else {
@@ -308,7 +311,9 @@ func processContract(
 	processedCount := 0
 	logsProcessed := 0
 	var maxBlockHeight uint64 = lastProcessed[contract.Address]
+	var storeErr error
 
+docs:
 	for cursor.Next(ctx) {
 		var doc MongoContractState
 		if err := cursor.Decode(&doc); err != nil {
@@ -323,6 +328,10 @@ func processContract(
 			log.Printf("[mongo] ERROR: undecodable contract output for %s (cursor held below it, retried next pass): %v", contract.Address, err)
 			break
 		}
+
+		// INDEXER-DEDUP-CROSS-CONTRACT-1: identical logs (same tx, same text)
+		// in one output are counted, so each is its own row.
+		seen := map[string]int{}
 
 		// Process each result that has logs, matching with corresponding input
 		for resultIdx, result := range doc.Results {
@@ -366,6 +375,8 @@ func processContract(
 
 			// Process each log in the result
 			for _, logEntry := range result.Logs {
+				occ := seen[txHash+"\x00"+logEntry]
+				seen[txHash+"\x00"+logEntry] = occ + 1
 				ev := types.LogEvent{
 					BlockHeight:     blockHeight,
 					TxHash:          txHash,
@@ -373,22 +384,19 @@ func processContract(
 					ContractAddress: doc.ContractID,
 					Log:             logEntry,
 					Timestamp:       timestamp,
+					Occurrence:      occ,
 				}
 
-				// Insert raw log for traceability
-				_, err := db.Exec(
-					`INSERT INTO contract_logs (block_height, tx_hash, contract_address, log, ts)
-					 VALUES ($1, $2, $3, $4, $5)
-					 ON CONFLICT DO NOTHING`,
-					ev.BlockHeight, ev.TxHash, ev.ContractAddress, ev.Log, ev.Timestamp,
-				)
-				if err != nil {
-					log.Printf("[mongo] insert contract_logs error: %v", err)
-				}
-
-				// Find mapping and insert into specific table
-				if mapping := mapper.FindMapping(ev.ContractAddress, ev.Log); mapping != nil {
-					datalayer.InsertLog(db, *mapping, ev)
+				// Raw log for traceability, and the typed row when a mapping matches
+				if err := storeEvent(db, ev, mapper.FindMapping(ev.ContractAddress, ev.Log)); err != nil {
+					// INDEXER-INSERT-FAIL-LOST-1: neither stored nor kept (the
+					// database is down): hold the cursor below this output, as
+					// for an undecodable one; it is read again next poll.
+					if doc.BlockHeight > 0 && maxBlockHeight >= doc.BlockHeight {
+						maxBlockHeight = doc.BlockHeight - 1
+					}
+					storeErr = err
+					break docs
 				}
 
 				logsProcessed++
@@ -412,6 +420,9 @@ func processContract(
 			processedCount, logsProcessed, contract.Address, maxBlockHeight)
 	}
 
+	if storeErr != nil {
+		return fmt.Errorf("event not stored, cursor held at block %d: %w", lastProcessed[contract.Address], storeErr)
+	}
 	return nil
 }
 
@@ -449,7 +460,9 @@ func scanForDiscovery(
 	defer cursor.Close(ctx)
 
 	var maxBlock uint64 = lastScan[template.DiscoverEvent]
+	var storeErr error
 
+docs:
 	for cursor.Next(ctx) {
 		var doc MongoContractState
 		if err := cursor.Decode(&doc); err != nil {
@@ -478,9 +491,18 @@ func scanForDiscovery(
 			continue
 		}
 
-		// Check each log for the discover event
+		// Check each log for the discover event. Occurrences are counted
+		// as processContract counts them (same tx key), so the discover
+		// event's row gets the same key on both paths.
+		seen := map[string]int{}
 		for resultIdx, result := range doc.Results {
+			occTx := doc.DocID
+			if resultIdx < len(doc.Inputs) {
+				occTx = doc.Inputs[resultIdx]
+			}
 			for _, logEntry := range result.Logs {
+				occ := seen[occTx+"\x00"+logEntry]
+				seen[occTx+"\x00"+logEntry] = occ + 1
 				if !mapper.MatchesLogType(*discoverMapping, logEntry) {
 					continue
 				}
@@ -488,8 +510,14 @@ func scanForDiscovery(
 				// Found a matching discover event — register this contract
 				isNew, err := mapper.RegisterDiscoveredContract(db, doc.ContractID, template.DiscoverEvent, doc.BlockHeight)
 				if err != nil {
+					// INDEXER-INSERT-FAIL-LOST-1: the contract would never be
+					// found (the scan moved on): hold the scan below this output.
 					log.Printf("[discovery] failed to register contract %s: %v", doc.ContractID, err)
-					continue
+					if doc.BlockHeight > 0 && maxBlock >= doc.BlockHeight {
+						maxBlock = doc.BlockHeight - 1
+					}
+					storeErr = fmt.Errorf("registering %s: %w", doc.ContractID, err)
+					break docs
 				}
 				if isNew {
 					log.Printf("[discovery] discovered new contract %s via %q at block %d",
@@ -530,22 +558,19 @@ func scanForDiscovery(
 						ContractAddress: doc.ContractID,
 						Log:             logEntry,
 						Timestamp:       timestamp,
+						Occurrence:      occ,
 					}
 
-					// Insert raw log
-					_, _ = db.Exec(
-						`INSERT INTO contract_logs (block_height, tx_hash, contract_address, log, ts)
-						 VALUES ($1, $2, $3, $4, $5)
-						 ON CONFLICT DO NOTHING`,
-						ev.BlockHeight, ev.TxHash, ev.ContractAddress, ev.Log, ev.Timestamp,
-					)
-
-					// Insert into mapped table if there's a mapping for the discover event
-					for _, m := range template.Events {
-						if m.LogType == template.DiscoverEvent {
-							datalayer.InsertLog(db, m, ev)
-							break
+					// Raw log and the discover event's typed row (a failed write is
+					// kept and retried, INDEXER-INSERT-FAIL-LOST-1). Not kept either:
+					// hold the scan below this output. The contract is registered, so
+					// its own pass (from block 0) stores this event too.
+					if err := storeEvent(db, ev, discoverMapping); err != nil {
+						if doc.BlockHeight > 0 && maxBlock >= doc.BlockHeight {
+							maxBlock = doc.BlockHeight - 1
 						}
+						storeErr = err
+						break docs
 					}
 				}
 			}
@@ -556,6 +581,9 @@ func scanForDiscovery(
 		lastScan[template.DiscoverEvent] = maxBlock
 	}
 
+	if storeErr != nil {
+		return storeErr
+	}
 	return cursor.Err()
 }
 
