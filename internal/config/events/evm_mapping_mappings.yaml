@@ -1,23 +1,44 @@
 # ===============================
-# EVM MAPPING CONTRACT (ETH / USDC bridge) - STATIC MAPPING
+# EVM BRIDGE (ETH / USDC) - STATIC MAPPING
 # ===============================
 #
-# Mainnet EVM bridge. On every deposit it credits to a Magi account it logs
-# (account-mapping DEPOSIT-LOG-1, mapping/deposit_log.go):
+# The EVM bridge credits a proven Ethereum deposit on Magi and logs one line
+# per credit, the same way the BTC bridge does, so a wallet can list deposits
+# it was credited by. Without this file the events exist on chain but no table
+# does, and a client asking for them gets
+# "field 'evm_mapping_deposit_events' not found in type: 'query_root'".
 #
-#   map|t=<credited Magi account>|f=<0x sender>|a=<amount, smallest units>|as=<eth|usdc>|bn=<L1 block>|ti=<tx index>
+# Log format (evm-mapping-contract/contract/mapping/deposit_log.go):
 #
-# the BTC bridge's "map|t=|f=|a=" line plus the asset and the Ethereum
-# transaction's place (block + index: the ERC-20 and MagiDeposit paths key a
-# deposit by a receipt hash, not the Ethereum tx hash). Altera lists these
-# rows as the account's ETH/USDC deposits. The amount is the asset's smallest
-# units (wei; USDC has 6 decimals), kept as text: a numeric field is parsed as
-# a float64, which cannot hold a wei amount exactly (0.01 ETH = 1e16 > 2^53).
+#   map|t=<credited Magi account>|f=<0x sender>|a=<amount, smallest units>
+#      |as=<asset>|bn=<L1 block>|ti=<L1 tx index>
+#
+# Live example, mainnet block 112117220:
+#   map|t=hive:forykw|f=0xb05db4650b90afd4dda1611b317df3972a899e5a
+#      |a=20000000000000000|as=eth|bn=26526865|ti=152
+#
+# The bridge names the L1 BLOCK and TX INDEX rather than a transaction hash:
+# the ERC-20 and MagiDeposit paths prove a receipt and key it by a receipt
+# hash, so block + index is the one identifier that names the same Ethereum
+# transaction on every path.
+#
+# 🔑 `amount` is a STRING, not numeric. The CSV parser normalises every
+# `numeric` field to float64, which only holds integers exactly below 2^53
+# (~9.0e15). ETH amounts are in WEI, so anything from about 0.009 ETH up is
+# past that — 1.234567890123456789e18 wei would be stored rounded. Keeping the
+# raw token as text is exact, and it is what clients already expect (Altera's
+# EvmDepositEvent.amount is typed string, "smallest units as text").
+#
+# Both networks' bridges are listed: a contract that does not exist on the
+# network this indexer follows simply never matches a log.
 # ===============================
 
 contracts:
+  # Mainnet bridge (Ethereum mainnet)
   - address: "vsc1BqoXD32CWWx9UBfh18TnN7Es85RBut2Uhr"
-    events:
+    events: &evm_bridge_events
+      # Deposit credited — ETH or an ERC-20, from any of the three deposit
+      # paths (plain ETH, plain ERC-20, MagiDeposit).
       - log_type: "map"
         table: "evm_mapping_deposit_events"
         schema:
@@ -27,13 +48,38 @@ contracts:
           asset: string
           l1_block: numeric
           l1_tx_index: numeric
+          swapped: numeric
         parse: "csv"
         delimiter: "|"
         key_delimiter: "="
-        fields:
-          recipient: "1"
-          sender: "2"
-          amount: "3"
-          asset: "4"
-          l1_block: "5"
-          l1_tx_index: "6"
+        # field_count counts every "|"-separated token INCLUDING the "map"
+        # prefix; positions are 1-indexed after it.
+        variants:
+          # The shipped layout: 7 parts.
+          - field_count: 7
+            fields:
+              recipient: "1"
+              sender: "2"
+              amount: "3"
+              asset: "4"
+              l1_block: "5"
+              l1_tx_index: "6"
+          # 8 parts: a deposit routed straight into a DEX swap adds `sw=1`.
+          # There `amount`/`asset` describe what was PAID IN on Ethereum and
+          # `recipient` is who the swap paid out to — no account's balance
+          # moved in `asset`, so a consumer must not read it as a credit.
+          # The settled output is the router's own swap event for the same
+          # transaction (dex_pool_swap_events).
+          - field_count: 8
+            fields:
+              recipient: "1"
+              sender: "2"
+              amount: "3"
+              asset: "4"
+              l1_block: "5"
+              l1_tx_index: "6"
+              swapped: "7"
+
+  # Testnet bridge (Sepolia)
+  - address: "vsc1Bo8h3TMFAYX5rkgCeauXFywZGiMbUftQL2"
+    events: *evm_bridge_events
