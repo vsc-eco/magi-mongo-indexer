@@ -19,50 +19,60 @@ views:
         owner,
         indexer_block_height AS init_block,
         indexer_ts AS init_ts
-      FROM magi_token_init_events;
+      FROM magi_token_init_events i
+      -- a token still moving over from Hive Engine, or given up, is not one yet
+      WHERE NOT EXISTS (
+          SELECT 1 FROM magi_token_migration_start_events m
+          WHERE m.indexer_contract_id = i.indexer_contract_id)
+        OR EXISTS (
+          SELECT 1 FROM magi_token_migration_live_events l
+          WHERE l.indexer_contract_id = i.indexer_contract_id);
 
   # Current balances — computed from transfer events
   # Mints have from = '' (empty), burns have to = '' (empty)
+  # Holders that came over from Hive Engine count once their token is live.
+  # A filter on the account reaches the index of every part through the GROUP BY.
   - name: magi_token_balances
     sql: |
       CREATE OR REPLACE VIEW magi_token_balances AS
-      WITH incoming AS (
-        SELECT
-          indexer_contract_id AS contract_id,
-          "to" AS account,
-          SUM(amount) AS total_in
+      SELECT contract_id, account, SUM(amount) AS balance
+      FROM (
+        SELECT indexer_contract_id AS contract_id, "to" AS account, amount
         FROM magi_token_transfer_events
         WHERE "to" != ''
-        GROUP BY indexer_contract_id, "to"
-      ),
-      outgoing AS (
-        SELECT
-          indexer_contract_id AS contract_id,
-          "from" AS account,
-          SUM(amount) AS total_out
+        UNION ALL
+        SELECT indexer_contract_id, "from", -amount
         FROM magi_token_transfer_events
         WHERE "from" != ''
-        GROUP BY indexer_contract_id, "from"
-      )
-      SELECT
-        COALESCE(i.contract_id, o.contract_id) AS contract_id,
-        COALESCE(i.account, o.account) AS account,
-        COALESCE(i.total_in, 0) - COALESCE(o.total_out, 0) AS balance
-      FROM incoming i
-      FULL OUTER JOIN outgoing o
-        ON i.contract_id = o.contract_id AND i.account = o.account
-      WHERE COALESCE(i.total_in, 0) - COALESCE(o.total_out, 0) > 0;
+        UNION ALL
+        SELECT c.indexer_contract_id, c.account, c.amount
+        FROM magi_token_migration_credit_events c
+        WHERE EXISTS (
+          SELECT 1 FROM magi_token_migration_live_events l
+          WHERE l.indexer_contract_id = c.indexer_contract_id)
+      ) moves
+      GROUP BY contract_id, account
+      HAVING SUM(amount) > 0;
 
-  # Current supply per token — total minted minus total burned
+  # Current supply per token — total minted minus total burned, plus what came over
+  # from Hive Engine (its staked part is a normal mint to the staking contract)
   - name: magi_token_supply
     sql: |
       CREATE OR REPLACE VIEW magi_token_supply AS
-      SELECT
-        indexer_contract_id AS contract_id,
-        SUM(CASE WHEN "from" = '' THEN amount ELSE 0 END) -
-        SUM(CASE WHEN "to" = '' THEN amount ELSE 0 END) AS current_supply
-      FROM magi_token_transfer_events
-      GROUP BY indexer_contract_id;
+      SELECT contract_id, SUM(amount) AS current_supply
+      FROM (
+        SELECT
+          indexer_contract_id AS contract_id,
+          CASE WHEN "from" = '' THEN amount ELSE 0 END - CASE WHEN "to" = '' THEN amount ELSE 0 END AS amount
+        FROM magi_token_transfer_events
+        UNION ALL
+        SELECT c.indexer_contract_id, c.amount
+        FROM magi_token_migration_credit_events c
+        WHERE EXISTS (
+          SELECT 1 FROM magi_token_migration_live_events l
+          WHERE l.indexer_contract_id = c.indexer_contract_id)
+      ) moves
+      GROUP BY contract_id;
 
   # Latest owner per token — tracks ownership changes
   - name: magi_token_current_owner
@@ -122,3 +132,25 @@ views:
       LEFT JOIN magi_token_supply s ON r.contract_id = s.contract_id
       LEFT JOIN magi_token_current_owner co ON r.contract_id = co.contract_id
       LEFT JOIN magi_token_current_paused p ON r.contract_id = p.contract_id;
+
+  # Every migration from Hive Engine and how far it is
+  - name: magi_token_migrations
+    sql: |
+      CREATE OR REPLACE VIEW magi_token_migrations AS
+      SELECT
+        s.indexer_contract_id AS contract_id,
+        s.name,
+        s.indexer_block_height AS start_block,
+        COALESCE(b.batches, 0) AS batches,
+        COALESCE(b.holders, 0) AS holders,
+        CASE
+          WHEN EXISTS (SELECT 1 FROM magi_token_migration_live_events l WHERE l.indexer_contract_id = s.indexer_contract_id) THEN 'live'
+          WHEN EXISTS (SELECT 1 FROM magi_token_migration_cancel_events c WHERE c.indexer_contract_id = s.indexer_contract_id) THEN 'cancelled'
+          ELSE 'running'
+        END AS state
+      FROM magi_token_migration_start_events s
+      LEFT JOIN (
+        SELECT indexer_contract_id, MAX(batches) AS batches, MAX(holders) AS holders
+        FROM magi_token_migration_batch_events
+        GROUP BY indexer_contract_id
+      ) b ON b.indexer_contract_id = s.indexer_contract_id;

@@ -123,6 +123,17 @@ func EnsureTables(db *sql.DB, mappings *types.MappingFile) error {
 				return err
 			}
 
+			for _, list := range m.Indexes {
+				var on []string
+				for _, col := range strings.Split(list, ",") {
+					on = append(on, pqQuoteIdent(strings.TrimSpace(col)))
+				}
+				name := sanitizeIdent(m.Table + "_" + strings.NewReplacer(",", "_", " ", "").Replace(list) + "_idx")
+				if _, err := db.Exec(fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s ON %s (%s)`, pqQuoteIdent(name), pqQuoteIdent(m.Table), strings.Join(on, ", "))); err != nil {
+					return err
+				}
+			}
+
 			log.Println("Ensured table:", m.Table)
 		}
 	}

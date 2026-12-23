@@ -29,6 +29,11 @@ func storeEvent(db *sql.DB, ev types.LogEvent, mapping *types.EventMapping) erro
 	if mapping == nil {
 		return nil
 	}
+	return storeTyped(db, ev, mapping)
+}
+
+// storeTyped writes the event's typed row, with the same promise.
+func storeTyped(db *sql.DB, ev types.LogEvent, mapping *types.EventMapping) error {
 	if err := datalayer.WriteWithRetry(func() error { return datalayer.InsertLog(db, *mapping, ev) }); err != nil {
 		if dlErr := datalayer.DeadLetter(db, datalayer.DeadTyped, mapping.Table, ev, err); dlErr != nil {
 			return fmt.Errorf("%s write failed (%v) and keeping the event failed: %w", mapping.Table, err, dlErr)
