@@ -250,6 +250,10 @@ func TestStakingRows(t *testing.T) {
 	w.one(stk, "unstake", "5", "stk_unstake|dave|10000|5/1/4/1766500000/151200")
 	w.one(stk, "delegate", "bob|2", "stk_delegate|dave|bob|2")
 	w.one(stk, "undelegate", "bob|1", "stk_undelegate|dave|bob|10001|1/1766500000")
+	// Rewards change no row of an account's stake: the site reads them from the node.
+	w.one(stk, "add_reward", "vsc1Leo", "stk_pool|vsc1Leo|1")
+	w.one(stk, "claim_reward", "vsc1Leo|erin", "stk_reward|vsc1Leo|erin|7")
+	w.one(stk, "stop_reward", "vsc1Leo", "stk_pool|vsc1Leo|0")
 	w.one(second, "open_stake", "vsc1New|7|3", "stk_init||vsc1New|604800|3|0|0")
 	w.one(second, "stake", "did:pkh:eip155:1:0xAb|3", "stk_stake|did:pkh:eip155:1:0xAb|did:pkh:eip155:1:0xAb|3")
 	w.one(second, "stake_mint", "nothing", "stk_mig|1|1") // a log with no batch behind it
@@ -274,6 +278,7 @@ func TestStakingRows(t *testing.T) {
 	w.want("dave", "d|dave|bob s|dave u|dave|10000 w|dave|10001", q, stk, "dave")
 	w.want("an Ethereum wallet", "s|did:pkh:eip155:1:0xAb", q, second, "did:pkh:eip155:1:0xAb")
 	w.want("nobody else", "", q, second, "alice")
+	w.want("a reward is no stake", "", q, stk, "erin")
 }
 
 func TestListings(t *testing.T) {
