@@ -279,6 +279,18 @@ func TestStakingRows(t *testing.T) {
 	w.want("an Ethereum wallet", "s|did:pkh:eip155:1:0xAb", q, second, "did:pkh:eip155:1:0xAb")
 	w.want("nobody else", "", q, second, "alice")
 	w.want("a reward is no stake", "", q, stk, "erin")
+	// Our payout program asks for what is on its way out since a block. Two unstakes of
+	// one account are two rows, and a second stake does not make its first one newer.
+	w.one(stk, "stake", "dave|3", "stk_stake|alice|dave|3")
+	if err := processContract(context.Background(), w.db, c("contract_state"), c("block_headers"), c("transaction_pool"), c("hive_blocks"),
+		types.ContractMapping{Address: stk}, w.last); err != nil {
+		t.Fatal(err)
+	}
+	w.want("one row each, with its first block", "true",
+		`SELECT (COUNT(*) = COUNT(DISTINCT contract_id || line) AND MIN(first_block) > 0)::text FROM magi_token_stake_rows`)
+	w.want("the first stake counts", "true", `SELECT ((SELECT first_block FROM magi_token_stake_rows WHERE line = 's|dave') = (SELECT MIN(indexer_block_height) FROM magi_token_staking_stake_events WHERE account = 'dave'))::text`)
+	w.want("on the way out since its block", "w|dave|10001", `SELECT line FROM magi_token_stake_rows WHERE contract_id = $1 AND (line LIKE 'u|%' OR line LIKE 'w|%')
+		AND first_block >= (SELECT MIN(indexer_block_height) FROM magi_token_staking_undelegate_events) ORDER BY line`, stk)
 }
 
 func TestListings(t *testing.T) {

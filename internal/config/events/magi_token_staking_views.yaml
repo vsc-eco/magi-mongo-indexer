@@ -14,25 +14,26 @@ views:
         indexer_tx_hash AS init_tx
       FROM magi_token_staking_init_events;
 
-  # The state keys an account ever had on a staking contract. A row that is used up is
-  # empty on the node.
+  # The state keys an account ever had on a staking contract, and the block each was first
+  # seen in. A row that is used up is empty on the node.
   - name: magi_token_stake_rows
     sql: |
       CREATE OR REPLACE VIEW magi_token_stake_rows AS
-      SELECT DISTINCT contract_id, account, line
+      SELECT contract_id, account, line, MIN(block) AS first_block
       FROM (
-        SELECT indexer_contract_id AS contract_id, account, 's|' || account AS line
+        SELECT indexer_contract_id AS contract_id, account, 's|' || account AS line, indexer_block_height AS block
         FROM magi_token_staking_stake_events
         UNION ALL
-        SELECT indexer_contract_id, account, 'u|' || account || '|' || number
+        SELECT indexer_contract_id, account, 'u|' || account || '|' || number, indexer_block_height
         FROM magi_token_staking_unstake_events
         UNION ALL
-        SELECT indexer_contract_id, account, 'd|' || account || '|' || "to"
+        SELECT indexer_contract_id, account, 'd|' || account || '|' || "to", indexer_block_height
         FROM magi_token_staking_delegate_events
         UNION ALL
-        SELECT indexer_contract_id, account, 'w|' || account || '|' || number
+        SELECT indexer_contract_id, account, 'w|' || account || '|' || number, indexer_block_height
         FROM magi_token_staking_undelegate_events
         UNION ALL
-        SELECT indexer_contract_id, account, line
+        SELECT indexer_contract_id, account, line, indexer_block_height
         FROM magi_token_staking_line_events
-      ) seen;
+      ) seen
+      GROUP BY contract_id, account, line;
