@@ -239,6 +239,43 @@ func TestMigration_HoldsWhenTheDatabaseIsAway(t *testing.T) {
 	w.want("stored", "1", `SELECT COUNT(*) FROM magi_token_migration_credit_events`)
 }
 
+// Where an account's stake is: the rows that came over from Hive Engine and the ones
+// it made since, per contract.
+func TestStakingRows(t *testing.T) {
+	const stk, second = "vsc1Stk", "vsc1Second"
+	w := migSetup(t)
+	w.one(stk, "init_stake", "leo|r", "stk_init|leo|vsc1Leo|604800|4|1|259200")
+	w.one(stk, "stake_mint", zeros+"|d|alice|bob:7,s|alice:100,s|carol:5,u|alice|0001:9/3/3/1766500000/86400,w|carol|0001:4/1766500000", "stk_mig|1|5")
+	w.one(stk, "stake", "dave|10", "stk_stake|alice|dave|10")
+	w.one(stk, "unstake", "5", "stk_unstake|dave|10000|5/1/4/1766500000/151200")
+	w.one(stk, "delegate", "bob|2", "stk_delegate|dave|bob|2")
+	w.one(stk, "undelegate", "bob|1", "stk_undelegate|dave|bob|10001|1/1766500000")
+	w.one(second, "open_stake", "vsc1New|7|3", "stk_init||vsc1New|604800|3|0|0")
+	w.one(second, "stake", "did:pkh:eip155:1:0xAb|3", "stk_stake|did:pkh:eip155:1:0xAb|did:pkh:eip155:1:0xAb|3")
+	w.one(second, "stake_mint", "nothing", "stk_mig|1|1") // a log with no batch behind it
+	c := w.mdb.Collection
+	for i := 0; i < 2; i++ {
+		w.last = map[string]uint64{}
+		for _, id := range []string{stk, second} {
+			if _, err := mapper.RegisterDiscoveredContract(w.db, id, "stk_init", 1); err != nil {
+				t.Fatal(err)
+			}
+			if err := processContract(context.Background(), w.db, c("contract_state"), c("block_headers"), c("transaction_pool"), c("hive_blocks"),
+				types.ContractMapping{Address: id}, w.last); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	w.want("contracts", "vsc1Second/vsc1New/604800/3 vsc1Stk/vsc1Leo/604800/4",
+		`SELECT contract_id || '/' || token_contract_id || '/' || cooldown || '/' || installments FROM magi_token_staking ORDER BY contract_id`)
+	q := `SELECT line FROM magi_token_stake_rows WHERE contract_id = $1 AND account = $2 ORDER BY line COLLATE "C"`
+	w.want("alice", "d|alice|bob s|alice u|alice|0001", q, stk, "alice")
+	w.want("carol", "s|carol w|carol|0001", q, stk, "carol")
+	w.want("dave", "d|dave|bob s|dave u|dave|10000 w|dave|10001", q, stk, "dave")
+	w.want("an Ethereum wallet", "s|did:pkh:eip155:1:0xAb", q, second, "did:pkh:eip155:1:0xAb")
+	w.want("nobody else", "", q, second, "alice")
+}
+
 func TestListings(t *testing.T) {
 	const router = "vsc1Brvi4YZHLkocYNAFd7Gf1JpsPjzNnv4i45"
 	w := migSetup(t)
