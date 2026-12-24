@@ -299,6 +299,14 @@ func TestListings(t *testing.T) {
 	w.one(router, "list_token", "", "lst_pend|n=mycoin|c=vsc1A|by=hive:a")
 	w.one(router, "list_token", "", "lst_pend|n=mycoin|c=vsc1B|by=hive:b")
 	w.one(router, "list_token", "", "lst_pend|n=next|c=vsc1C|by=hive:c")
+	w.one(router, "list_token", "", "lst_pend|n=bad|c=vsc1D|by=hive:d")
+	w.one(router, "decline_listing", "", "lst_no|n=bad|c=vsc1D|why=The name of a = bank, sorry.")
+	w.one(router, "list_token", "", "lst_pend|n=again|c=vsc1E|by=hive:e")
+	w.one(router, "decline_listing", "", "lst_no|n=again|c=vsc1E|why=no")
+	w.one(router, "list_token", "", "lst_pend|n=again|c=vsc1E|by=hive:e")
+	w.one(router, "list_token", "", "lst_pend|n=late|c=vsc1F|by=hive:f")
+	w.one(router, "decline_listing", "", "lst_no|n=late|c=vsc1F|why=no")
+	w.one(router, "approve_listing", "", "lst_live|n=late|c=vsc1F")
 	w.one(router, "list_token", "", "lst_live|n=leo|c=vsc1Leo")
 	w.one(router, "approve_listing", "", "lst_live|n=mycoin|c=vsc1A")
 	w.one(router, "suspend_listing", "", "lst_susp|n=leo|on=1")
@@ -308,11 +316,12 @@ func TestListings(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := `SELECT name || '/' || token_contract_id || '/' || state FROM dex_listings ORDER BY name, token_contract_id`
-	w.want("listings", "leo/vsc1Leo/suspended mycoin/vsc1A/live mycoin/vsc1B/taken next/vsc1C/pending", q)
+	w.want("listings", "again/vsc1E/pending bad/vsc1D/declined late/vsc1F/live leo/vsc1Leo/suspended mycoin/vsc1A/live mycoin/vsc1B/taken next/vsc1C/pending", q)
+	w.want("who asked, and why not", "hive:d: The name of a = bank, sorry.", `SELECT asked_by || ': ' || reason FROM dex_listings WHERE state = 'declined'`)
 	w.one(router, "suspend_listing", "", "lst_susp|n=leo|on=0")
 	if err := processContract(context.Background(), w.db, c("contract_state"), c("block_headers"), c("transaction_pool"), c("hive_blocks"),
 		types.ContractMapping{Address: router}, w.last); err != nil {
 		t.Fatal(err)
 	}
-	w.want("listings", "leo/vsc1Leo/live mycoin/vsc1A/live mycoin/vsc1B/taken next/vsc1C/pending", q)
+	w.want("listings", "again/vsc1E/pending bad/vsc1D/declined late/vsc1F/live leo/vsc1Leo/live mycoin/vsc1A/live mycoin/vsc1B/taken next/vsc1C/pending", q)
 }

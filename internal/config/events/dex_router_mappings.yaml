@@ -51,6 +51,20 @@ contracts:
           name: "1"
           token_contract_id: "2"
 
+      - log_type: "lst_no"
+        table: "dex_router_listing_declined_events"
+        schema:
+          name: string
+          token_contract_id: string
+          reason: string
+        parse: "csv"
+        delimiter: "|"
+        key_delimiter: "="
+        fields:
+          name: "1"
+          token_contract_id: "2"
+          reason: "3"
+
       - log_type: "lst_susp"
         table: "dex_router_listing_suspended_events"
         schema:
