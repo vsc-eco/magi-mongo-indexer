@@ -387,8 +387,14 @@ docs:
 					Occurrence:      occ,
 				}
 
-				// Raw log for traceability, and the typed row when a mapping matches
-				if err := storeEvent(db, ev, mapper.FindMapping(ev.ContractAddress, ev.Log)); err != nil {
+				// The holders of a migration batch first: a restart goes on after
+				// the last raw log, so the raw log must not be there without them.
+				err := storeMigrationBatch(ctx, db, txPoolCol, ev)
+				if err == nil {
+					// Raw log for traceability, and the typed row when a mapping matches
+					err = storeEvent(db, ev, mapper.FindMapping(ev.ContractAddress, ev.Log))
+				}
+				if err != nil {
 					// INDEXER-INSERT-FAIL-LOST-1: neither stored nor kept (the
 					// database is down): hold the cursor below this output, as
 					// for an undecodable one; it is read again next poll.

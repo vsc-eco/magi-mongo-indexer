@@ -38,6 +38,7 @@ contracts:
           from: string
           to: string
           amount: numeric
+        indexes: ["from", "to"]
         parse: "json"
         fields:
           from: "$.attributes.from"
@@ -85,3 +86,61 @@ contracts:
         parse: "json"
         fields:
           by: "$.attributes.by"
+
+      # A token that moves over from Hive Engine (HE-MIGRATE-1). It is not live, and
+      # not in any view, between mig_init and mig_live; after mig_cancel it never is.
+      - log_type: "mig_init"
+        table: "magi_token_migration_start_events"
+        schema:
+          name: string
+        indexes: ["indexer_contract_id"]
+        parse: "csv"
+        delimiter: "|"
+        fields:
+          name: "1"
+
+      # One per batch: how far the migration is
+      - log_type: "mig"
+        table: "magi_token_migration_batch_events"
+        schema:
+          batches: numeric
+          holders: numeric
+        indexes: ["indexer_contract_id"]
+        parse: "csv"
+        delimiter: "|"
+        fields:
+          batches: "1"
+          holders: "2"
+
+      # One per holder. No contract writes this: the indexer makes it from the batch
+      # call behind each "mig" log (internal/indexer/fetcher/migration.go)
+      - log_type: "mig_credit"
+        table: "magi_token_migration_credit_events"
+        schema:
+          account: string
+          amount: numeric
+        indexes: ["account"]
+        parse: "json"
+        fields:
+          account: "$.attributes.account"
+          amount: "$.attributes.amount"
+
+      - log_type: "mig_live"
+        table: "magi_token_migration_live_events"
+        schema:
+          name: string
+        indexes: ["indexer_contract_id"]
+        parse: "csv"
+        delimiter: "|"
+        fields:
+          name: "1"
+
+      - log_type: "mig_cancel"
+        table: "magi_token_migration_cancel_events"
+        schema:
+          name: string
+        indexes: ["indexer_contract_id"]
+        parse: "csv"
+        delimiter: "|"
+        fields:
+          name: "1"

@@ -1,0 +1,44 @@
+# ===============================
+# DEX ROUTER - Database Views
+# ===============================
+
+views:
+  # Tokens that listed themselves, one row per name and contract:
+  #   pending    waits for the DAO's approve
+  #   declined   the DAO said no, see reason. The owner can ask again
+  #   live       can be swapped
+  #   suspended  was live, the DAO stopped its swaps
+  #   taken      waited, and the name went to another contract
+  - name: dex_listings
+    sql: |
+      CREATE OR REPLACE VIEW dex_listings AS
+      SELECT
+        a.name,
+        a.token_contract_id,
+        CASE
+          WHEN w.token_contract_id IS NULL AND n.block >= MAX(a.block) THEN 'declined'
+          WHEN w.token_contract_id IS NULL THEN 'pending'
+          WHEN w.token_contract_id <> a.token_contract_id THEN 'taken'
+          WHEN COALESCE(s.suspended, FALSE) THEN 'suspended'
+          ELSE 'live'
+        END AS state,
+        MIN(a.block) AS since_block,
+        MAX(a.by) AS asked_by,
+        n.reason
+      FROM (
+        SELECT name, token_contract_id, indexer_block_height AS block, by FROM dex_router_listing_pending_events
+        UNION ALL
+        SELECT name, token_contract_id, indexer_block_height, NULL FROM dex_router_listing_live_events
+      ) a
+      LEFT JOIN dex_router_listing_live_events w ON w.name = a.name
+      LEFT JOIN (
+        SELECT DISTINCT ON (name) name, suspended
+        FROM dex_router_listing_suspended_events
+        ORDER BY name, indexer_block_height DESC, indexer_id DESC
+      ) s ON s.name = a.name
+      LEFT JOIN (
+        SELECT DISTINCT ON (name, token_contract_id) name, token_contract_id, reason, indexer_block_height AS block
+        FROM dex_router_listing_declined_events
+        ORDER BY name, token_contract_id, indexer_block_height DESC, indexer_id DESC
+      ) n ON n.name = a.name AND n.token_contract_id = a.token_contract_id
+      GROUP BY a.name, a.token_contract_id, w.token_contract_id, s.suspended, n.reason, n.block;

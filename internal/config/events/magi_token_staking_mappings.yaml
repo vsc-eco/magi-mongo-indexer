@@ -1,0 +1,91 @@
+# The staking contract of a Magi token (he-migration, stake/main.go).
+#
+# Only where an account's rows are: which contract, which state keys. The amounts are
+# read from the node, so a line that is missing or wrong here never shows a wrong one.
+# Anybody can log "stk_init", so whoever reads these rows checks the contract's code.
+# An account is written as the contract does: "alice", or a full address.
+
+contracts:
+  - discoverEvent: "stk_init"
+    events:
+      - log_type: "stk_init"
+        table: "magi_token_staking_init_events"
+        schema:
+          token: string
+          cooldown: numeric
+          installments: numeric
+        indexes: ["token"]
+        parse: "csv"
+        delimiter: "|"
+        fields:
+          token: "2"
+          cooldown: "3"
+          installments: "4"
+
+      - log_type: "stk_stake"
+        table: "magi_token_staking_stake_events"
+        schema:
+          from: string
+          account: string
+          amount: numeric
+        indexes: ["account"]
+        parse: "csv"
+        delimiter: "|"
+        fields:
+          from: "1"
+          account: "2"
+          amount: "3"
+
+      - log_type: "stk_unstake"
+        table: "magi_token_staking_unstake_events"
+        schema:
+          account: string
+          number: string
+        indexes: ["account"]
+        parse: "csv"
+        delimiter: "|"
+        fields:
+          account: "1"
+          number: "2"
+
+      - log_type: "stk_delegate"
+        table: "magi_token_staking_delegate_events"
+        schema:
+          account: string
+          to: string
+          amount: numeric
+        indexes: ["account"]
+        parse: "csv"
+        delimiter: "|"
+        fields:
+          account: "1"
+          to: "2"
+          amount: "3"
+
+      - log_type: "stk_undelegate"
+        table: "magi_token_staking_undelegate_events"
+        schema:
+          account: string
+          to: string
+          number: string
+        indexes: ["account"]
+        parse: "csv"
+        delimiter: "|"
+        fields:
+          account: "1"
+          to: "2"
+          number: "3"
+
+      # One per line of the staking list that came over from Hive Engine. No contract
+      # writes this: the indexer makes it from the batch call behind each "stk_mig" log
+      # (internal/indexer/fetcher/migration.go)
+      - log_type: "stk_line"
+        table: "magi_token_staking_line_events"
+        schema:
+          account: string
+          line: string
+        indexes: ["account"]
+        parse: "json"
+        fields:
+          account: "$.attributes.account"
+          line: "$.attributes.line"

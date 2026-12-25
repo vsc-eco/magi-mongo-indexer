@@ -47,6 +47,9 @@ type EventMapping struct {
 	KeyDelimiter string            `yaml:"key_delimiter,omitempty"`
 	Fields       map[string]string `yaml:"fields,omitempty"`
 	Variants     []EventVariant    `yaml:"variants,omitempty"`
+	// Indexes are extra, non-unique indexes on the table: each entry is a column
+	// or a comma-separated list of columns of the schema.
+	Indexes []string `yaml:"indexes,omitempty"`
 }
 
 // EventVariant describes one possible CSV layout for an event. FieldCount is

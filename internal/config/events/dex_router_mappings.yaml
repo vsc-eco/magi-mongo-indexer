@@ -23,3 +23,56 @@ contracts:
           asset0: "1"
           asset1: "2"
           pool_contract_id: "3"
+
+      # Tokens that list themselves (AUTO-LIST-1). Pools that do so log reg_pool too.
+      - log_type: "lst_pend"
+        table: "dex_router_listing_pending_events"
+        schema:
+          name: string
+          token_contract_id: string
+          by: string
+        parse: "csv"
+        delimiter: "|"
+        key_delimiter: "="
+        fields:
+          name: "1"
+          token_contract_id: "2"
+          by: "3"
+
+      - log_type: "lst_live"
+        table: "dex_router_listing_live_events"
+        schema:
+          name: string
+          token_contract_id: string
+        parse: "csv"
+        delimiter: "|"
+        key_delimiter: "="
+        fields:
+          name: "1"
+          token_contract_id: "2"
+
+      - log_type: "lst_no"
+        table: "dex_router_listing_declined_events"
+        schema:
+          name: string
+          token_contract_id: string
+          reason: string
+        parse: "csv"
+        delimiter: "|"
+        key_delimiter: "="
+        fields:
+          name: "1"
+          token_contract_id: "2"
+          reason: "3"
+
+      - log_type: "lst_susp"
+        table: "dex_router_listing_suspended_events"
+        schema:
+          name: string
+          suspended: bool
+        parse: "csv"
+        delimiter: "|"
+        key_delimiter: "="
+        fields:
+          name: "1"
+          suspended: "2"
