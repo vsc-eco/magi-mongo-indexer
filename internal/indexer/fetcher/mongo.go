@@ -583,8 +583,10 @@ docs:
 		}
 	}
 
-	if maxBlock > lastScan[template.DiscoverEvent] {
-		lastScan[template.DiscoverEvent] = maxBlock
+	// The node writes a block's outputs one at a time: the newest block may not have
+	// been whole yet, so the next scan reads it again.
+	if maxBlock > lastScan[template.DiscoverEvent]+1 {
+		lastScan[template.DiscoverEvent] = maxBlock - 1
 	}
 
 	if storeErr != nil {
