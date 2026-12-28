@@ -35,5 +35,12 @@ views:
         UNION ALL
         SELECT indexer_contract_id, account, line, indexer_block_height
         FROM magi_token_staking_line_events
+        UNION ALL
+        SELECT indexer_contract_id, "to", 'i|' || "to", indexer_block_height
+        FROM magi_token_staking_delegate_events
+        UNION ALL
+        SELECT indexer_contract_id, split_part(line, '|', 3), 'i|' || split_part(line, '|', 3), indexer_block_height
+        FROM magi_token_staking_line_events
+        WHERE line LIKE 'd|%'
       ) seen
       GROUP BY contract_id, account, line;

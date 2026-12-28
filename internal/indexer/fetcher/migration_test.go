@@ -257,6 +257,7 @@ func TestStakingRows(t *testing.T) {
 	w.one(second, "open_stake", "vsc1New|7|3", "stk_init||vsc1New|604800|3|0|0")
 	w.one(second, "stake", "did:pkh:eip155:1:0xAb|3", "stk_stake|did:pkh:eip155:1:0xAb|did:pkh:eip155:1:0xAb|3")
 	w.one(second, "stake_mint", "nothing", "stk_mig|1|1") // a log with no batch behind it
+	w.one(second, "delegate", "did:pkh:eip155:1:0xCd|1", "stk_delegate|did:pkh:eip155:1:0xAb|did:pkh:eip155:1:0xCd|1")
 	c := w.mdb.Collection
 	for i := 0; i < 2; i++ {
 		w.last = map[string]uint64{}
@@ -276,7 +277,10 @@ func TestStakingRows(t *testing.T) {
 	w.want("alice", "d|alice|bob s|alice u|alice|0001", q, stk, "alice")
 	w.want("carol", "s|carol w|carol|0001", q, stk, "carol")
 	w.want("dave", "d|dave|bob s|dave u|dave|10000 w|dave|10001", q, stk, "dave")
-	w.want("an Ethereum wallet", "s|did:pkh:eip155:1:0xAb", q, second, "did:pkh:eip155:1:0xAb")
+	w.want("an Ethereum wallet", "d|did:pkh:eip155:1:0xAb|did:pkh:eip155:1:0xCd s|did:pkh:eip155:1:0xAb", q, second, "did:pkh:eip155:1:0xAb")
+	w.want("who only received, here", "i|did:pkh:eip155:1:0xCd", q, second, "did:pkh:eip155:1:0xCd")
+	w.want("who only received, there and here", "i|bob", q, stk, "bob")
+	w.want("since the list came over", "true", `SELECT ((SELECT first_block FROM magi_token_stake_rows WHERE line = 'i|bob') = (SELECT first_block FROM magi_token_stake_rows WHERE line = 'd|alice|bob'))::text`)
 	w.want("nobody else", "", q, second, "alice")
 	w.want("a reward is no stake", "", q, stk, "erin")
 	// Our payout program asks for what is on its way out since a block. Two unstakes of
